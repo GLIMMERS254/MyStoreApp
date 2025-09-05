@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Available Items & Ordering</title>
+    <!-- Include Tailwind CSS from CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Firebase Libraries -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, doc, onSnapshot, setDoc, addDoc, getDoc, updateDoc, deleteDoc, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- Firebase Initialization and Auth ---
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+        
+        let userId = null;
+        let isAdminAuthenticated = false;
+        
+        // This listener ensures we have the user ID before trying to access Firestore
+        onAuthStateChanged(auth, async (user) => {
+            if (user) {
+                userId = user.uid;
+                document.getElementById('user-id').textContent = `User ID: ${userId}`;
+                initializeAppWithData();
+            } else {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken).catch(console.error);
+                } else {
+                    await signInAnonymously(auth).catch(console.error);
+                }
+            }
+        });
+        
+        // --- Core App Logic (inside an async function) ---
+        async function initializeAppWithData() {
+            // Firestore collection paths for public data
+            const itemsCollection = collection(db, 'artifacts', appId, 'public', 'data', 'items');
+            const ordersCollection = collection(db, 'artifacts', appId, 'public', 'data', 'orders');
+            const adminDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'admin');
+            
+            let availableItems = [];
+            let currentOrder = [];
+            let adminPassword = null;
+            
+            const itemsContainer = document.getElementById('items-container');
+            const cartList = document.getElementById('cart-list');
+            const totalDisplay = document.getElementById('total-display');
+            const ordersContainer = document.getElementById('orders-container');
+            const receiptModal = document.getElementById('receipt-modal');
+            const receiptContent = document.getElementById('receipt-content');
+            const adminLoginPasswordInput = document.getElementById('admin-login-password');
+            const adminPanelForms = document.getElementById('admin-panel-forms');
+            const passwordModal = document.getElementById('password-setup-modal');
+            const messageBox = document.getElementById('message-box');
+            const mobilePaymentModal = document.getElementById('mobile-payment-modal');
+
+            function showMessage(message, type = 'info') {
+                messageBox.textContent = message;
+                messageBox.className = `p-3 mb-4 rounded-lg text-white font-semibold ${type === 'error' ? 'bg-red-500' : 'bg-green-500'}`;
+                messageBox.classList.remove('hidden');
+                setTimeout(() => messageBox.classList.add('hidden'), 3000);
+            }
+
+            // Check if password exists in the database
+            const adminDoc = await getDoc(adminDocRef);
+            if (!adminDoc.exists()) {
+                passwordModal.classList.remove('hidden');
+                document.getElementById('set-password-btn').addEventListener('click', async () => {
+                    const newPassword = document.getElementById('new-password-input').value;
+                    if (newPassword.length > 0) {
+                        await setDoc(adminDocRef, { password: newPassword });
+                        adminPassword = newPassword;
+                        passwordModal.classList.add('hidden');
+                        startAppListeners();
+                    }
+                });
+            } else {
+                adminPassword = adminDoc.data().password;
+                startAppListeners();
+            }
+
+            function startAppListeners() {
+                // Listen for real-time updates to the items list
+                onSnapshot(itemsCollection, (snapshot) => {
+                    availableItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    renderItems();
+                });
+                
+                // Listen for real-time updates to the orders list
+                onSnapshot(ordersCollection, (snapshot) => {
+                    const orders = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    renderOrders(orders);
+                });
+
+                // Add event listeners to main buttons
+                document.getElementById('place-order-btn').addEventListener('click', placeOrder);
+                document.getElementById('close-receipt-btn').addEventListener('click', () => {
+                    receiptModal.classList.add('hidden');
+                });
+                document.getElementById('confirm-mobile-payment-btn').addEventListener('click', processMobilePayment);
+                document.getElementById('cancel-mobile-payment-btn').addEventListener('click', () => {
+                    mobilePaymentModal.classList.add('hidden');
+                });
+
+                // Admin-specific event listeners
+                document.getElementById('unlock-admin-btn').addEventListener('click', authenticateAdmin);
+                document.getElementById('logout-admin-btn').addEventListener('click', () => {
+                    isAdminAuthenticated = false;
+                    adminPanelForms.classList.add('hidden');
+                    adminLoginPasswordInput.value = '';
+                    showMessage("Admin panel locked.", 'info');
+                });
+                document.getElementById('add-item-btn').addEventListener('click', addNewItem);
+                document.getElementById('update-item-btn').addEventListener('click', updateItemDetails);
+                document.getElementById('restock-btn').addEventListener('click', restockItem);
+                document.getElementById('reset-password-btn').addEventListener('click', resetAdminPassword);
+            }
+            
+            // Renders the available items list
+            function renderItems() {
+                itemsContainer.innerHTML = '';
+                availableItems.forEach(item => {
+                    const itemCard = document.createElement('div');
+                    itemCard.className = 'flex items-center justify-between space-x-4 bg-gray-50 p-4 rounded-xl shadow-sm';
+                    itemCard.innerHTML = `
+                        <div class="flex-grow">
+                            <h3 class="text-lg font-semibold text-gray-800">${item.name}</h3>
+                            <p class="text-sm text-gray-500">KSh ${item.price.toFixed(2)}</p>
+                            <p class="text-sm text-gray-500">Quantity: <span class="font-medium">${item.quantity !== undefined ? item.quantity : 'N/A'} ${item.unit || ''}</span></p>
+                        </div>
+                        <div class="flex items-center space-x-2">
+                            <input type="number" value="1" min="1" id="qty-${item.id}" class="w-16 text-center rounded-lg border border-gray-300 py-1 px-2 focus:ring-2 focus:ring-blue-500">
+                            <button data-id="${item.id}" class="add-to-cart-btn bg-blue-600 text-white p-2 rounded-full shadow-lg hover:bg-blue-700 transition-colors">
+                                Add to Cart
+                            </button>
+                        </div>
+                    `;
+                    itemsContainer.appendChild(itemCard);
+                });
+
+                // Populate the admin panel dropdowns
+                const updateItemSelect = document.getElementById('update-item-select');
+                const restockItemSelect = document.getElementById('restock-item-select');
+                updateItemSelect.innerHTML = availableItems.map(item => `<option value="${item.id}">${item.name}</option>`).join('');
+                restockItemSelect.innerHTML = availableItems.map(item => `<option value="${item.id}">${item.name}</option>`).join('');
+
+                // Add event listeners for the new buttons
+                document.querySelectorAll('.add-to-cart-btn').forEach(button => {
+                    button.addEventListener('click', addToCart);
+                });
+            }
+            
+            // Renders the current cart
+            function renderCart() {
+                cartList.innerHTML = '';
+                let total = 0;
+                currentOrder.forEach((orderItem, index) => {
+                    total += orderItem.price * orderItem.quantity;
+                    const cartItem = document.createElement('li');
+                    cartItem.className = 'flex justify-between items-center bg-white p-3 rounded-lg border-b border-gray-100 last:border-0';
+                    cartItem.innerHTML = `
+                        <span class="text-gray-700">${orderItem.name} x ${orderItem.quantity} ${orderItem.unit || ''}</span>
+                        <span class="text-gray-900 font-semibold">KSh ${(orderItem.price * orderItem.quantity).toFixed(2)}</span>
+                    `;
+                    cartList.appendChild(cartItem);
+                });
+                totalDisplay.textContent = `Total: KSh ${total.toFixed(2)}`;
+            }
+            
+            // Renders the list of placed orders
+            function renderOrders(orders) {
+                ordersContainer.innerHTML = '';
+                orders.forEach(order => {
+                    const orderItem = document.createElement('div');
+                    const statusColor = order.status === 'Ready' ? 'bg-green-500' : 'bg-yellow-500';
+                    const statusText = order.status === 'Ready' ? 'Ready!' : 'Pending';
+                    const buttonText = order.status === 'Ready' ? 'Mark as Pending' : 'Mark as Ready';
+                    const paymentText = order.paymentMethod === 'cash' ? 'Cash' : 'Mobile Payment';
+
+                    orderItem.className = 'bg-white p-4 rounded-lg shadow-sm border border-gray-200';
+                    orderItem.innerHTML = `
+                        <div class="flex justify-between items-center mb-2">
+                            <h4 class="text-lg font-semibold text-gray-800">Order from ${order.userId.substring(0, 8)}...</h4>
+                            <span class="text-sm font-medium text-white px-2 py-1 rounded-full ${statusColor}">${statusText}</span>
+                        </div>
+                        <p class="text-sm text-gray-600 mb-2">Payment: <span class="font-medium">${paymentText}</span></p>
+                        <ul class="text-sm text-gray-600 mb-4 list-disc list-inside">
+                            ${order.items.map(item => `<li>${item.name} x ${item.quantity} ${item.unit || ''} - KSh ${(item.price * item.quantity).toFixed(2)}</li>`).join('')}
+                        </ul>
+                        <div class="flex justify-between items-center">
+                            <span class="text-gray-900 font-bold">Total: KSh ${order.total.toFixed(2)}</span>
+                            <button data-id="${order.id}" data-status="${order.status}" class="toggle-status-btn bg-gray-200 text-gray-800 font-medium px-4 py-2 rounded-full hover:bg-gray-300 transition-colors">${buttonText}</button>
+                        </div>
+                    `;
+                    ordersContainer.appendChild(orderItem);
+                });
+
+                document.querySelectorAll('.toggle-status-btn').forEach(button => {
+                    button.addEventListener('click', toggleOrderStatus);
+                });
+            }
+
+            // Function to add an item to the cart
+            function addToCart(event) {
+                const itemId = event.target.dataset.id;
+                const quantity = parseInt(document.getElementById(`qty-${itemId}`).value, 10);
+                
+                const item = availableItems.find(i => i.id === itemId);
+                if (item && quantity > 0) {
+                    if (item.quantity !== undefined && item.quantity < quantity) {
+                        showMessage(`Not enough stock for ${item.name}. Only ${item.quantity} ${item.unit || ''} available.`, 'error');
+                        return;
+                    }
+                    const existingItem = currentOrder.find(o => o.id === itemId);
+                    if (existingItem) {
+                        existingItem.quantity += quantity;
+                    } else {
+                        currentOrder.push({ ...item, quantity });
+                    }
+                    renderCart();
+                }
+            }
+            
+            // Function to place the order
+            async function placeOrder() {
+                if (currentOrder.length === 0) {
+                    showMessage("Your cart is empty.", 'error');
+                    return;
+                }
+                
+                const total = currentOrder.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+                const paymentMethod = document.getElementById('payment-method').value;
+
+                if (paymentMethod === 'mobile-payment') {
+                    // Show the simulated mobile payment modal
+                    document.getElementById('mobile-payment-total').textContent = total.toFixed(2);
+                    mobilePaymentModal.classList.remove('hidden');
+                } else {
+                    // Proceed with cash payment
+                    await processOrder();
+                }
+            }
+
+            // Function to process the mobile payment (simulated)
+            async function processMobilePayment() {
+                mobilePaymentModal.classList.add('hidden');
+                await processOrder();
+            }
+
+            // Function to handle the actual order submission
+            async function processOrder() {
+                const total = currentOrder.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+                const paymentMethod = document.getElementById('payment-method').value;
+                try {
+                    await runTransaction(db, async (transaction) => {
+                        const orderData = {
+                            userId: userId,
+                            items: currentOrder,
+                            total: total,
+                            paymentMethod: paymentMethod,
+                            timestamp: new Date().toISOString(),
+                            status: 'Pending'
+                        };
+                        
+                        await addDoc(ordersCollection, orderData);
+
+                        for (const item of currentOrder) {
+                            const itemDocRef = doc(itemsCollection, item.id);
+                            const itemDoc = await transaction.get(itemDocRef);
+                            if (!itemDoc.exists()) {
+                                throw "Document does not exist!";
+                            }
+                            const newQuantity = itemDoc.data().quantity - item.quantity;
+                            transaction.update(itemDocRef, { quantity: newQuantity });
+                        }
+                    });
+                    
+                    showMessage("Order placed successfully!");
+                    generateReceipt({ items: currentOrder, total: total, paymentMethod: paymentMethod });
+                    currentOrder = [];
+                    renderCart();
+                } catch (e) {
+                    console.error("Error placing order: ", e);
+                    showMessage("Error placing order. Please try again.", 'error');
+                }
+            }
+
+            // Toggles an order's status between Ready and Pending
+            async function toggleOrderStatus(event) {
+                const orderId = event.target.dataset.id;
+                const currentStatus = event.target.dataset.status;
+                const newStatus = currentStatus === 'Ready' ? 'Pending' : 'Ready';
+                const orderDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'orders', orderId);
+
+                try {
+                    await updateDoc(orderDocRef, { status: newStatus });
+                } catch (e) {
+                    console.error("Error updating order status: ", e);
+                }
+            }
+
+            // Function to authenticate the admin password
+            function authenticateAdmin() {
+                const password = adminLoginPasswordInput.value;
+                if (password === adminPassword) {
+                    isAdminAuthenticated = true;
+                    adminPanelForms.classList.remove('hidden');
+                    showMessage("Admin panel unlocked!", 'info');
+                } else {
+                    showMessage("Incorrect password.", 'error');
+                }
+            }
+
+            // Function to add a new item to the available list
+            async function addNewItem() {
+                if (!isAdminAuthenticated) {
+                    showMessage("Please unlock the admin panel first.", 'error');
+                    return;
+                }
+
+                const itemName = document.getElementById('new-item-name').value;
+                const itemPrice = parseFloat(document.getElementById('new-item-price').value);
+                const itemQuantity = parseInt(document.getElementById('new-item-quantity').value, 10);
+                const itemUnit = document.getElementById('new-item-unit').value;
+
+                if (itemName && !isNaN(itemPrice) && itemPrice > 0 && !isNaN(itemQuantity) && itemQuantity >= 0) {
+                    const newItem = {
+                        name: itemName,
+                        price: itemPrice,
+                        quantity: itemQuantity,
+                        unit: itemUnit,
+                    };
+
+                    try {
+                        await addDoc(itemsCollection, newItem);
+                        showMessage("New item added successfully!");
+                        document.getElementById('new-item-name').value = '';
+                        document.getElementById('new-item-price').value = '';
+                        document.getElementById('new-item-quantity').value = '';
+                        document.getElementById('new-item-unit').value = '';
+                    } catch (e) {
+                        console.error("Error adding new item: ", e);
+                        showMessage("Error adding new item. Please try again.", 'error');
+                    }
+                } else {
+                    showMessage("Please enter valid item details.", 'error');
+                }
+            }
+
+            // Function to update an existing item's name and price
+            async function updateItemDetails() {
+                if (!isAdminAuthenticated) {
+                    showMessage("Please unlock the admin panel first.", 'error');
+                    return;
+                }
+                
+                const itemId = document.getElementById('update-item-select').value;
+                const newName = document.getElementById('updated-name-input').value;
+                const newPrice = parseFloat(document.getElementById('updated-price-input').value);
+                const newUnit = document.getElementById('updated-unit-input').value;
+
+                if (itemId && newName && !isNaN(newPrice) && newPrice > 0) {
+                    try {
+                        const updates = { name: newName, price: newPrice };
+                        if (newUnit) {
+                            updates.unit = newUnit;
+                        }
+                        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'items', itemId), updates);
+                        showMessage("Item details updated successfully!");
+                        document.getElementById('updated-name-input').value = '';
+                        document.getElementById('updated-price-input').value = '';
+                        document.getElementById('updated-unit-input').value = '';
+                    } catch (e) {
+                        console.error("Error updating item details: ", e);
+                        showMessage("Error updating item details. Please try again.", 'error');
+                    }
+                } else {
+                    showMessage("Please enter a valid name and price.", 'error');
+                }
+            }
+
+            // Function to restock an existing item's quantity
+            async function restockItem() {
+                if (!isAdminAuthenticated) {
+                    showMessage("Please unlock the admin panel first.", 'error');
+                    return;
+                }
+                
+                const itemId = document.getElementById('restock-item-select').value;
+                const quantityToAdd = parseInt(document.getElementById('restock-quantity-input').value, 10);
+
+                if (itemId && !isNaN(quantityToAdd) && quantityToAdd > 0) {
+                    try {
+                        const itemDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'items', itemId);
+                        await runTransaction(db, async (transaction) => {
+                            const itemDoc = await transaction.get(itemDocRef);
+                            const currentQuantity = itemDoc.data().quantity || 0;
+                            const newQuantity = currentQuantity + quantityToAdd;
+                            transaction.update(itemDocRef, { quantity: newQuantity });
+                        });
+                        
+                        showMessage("Item restocked successfully!");
+                        document.getElementById('restock-quantity-input').value = '';
+                    } catch (e) {
+                        console.error("Error restocking item: ", e);
+                        showMessage("Error restocking item. Please try again.", 'error');
+                    }
+                } else {
+                    showMessage("Please enter a valid quantity to add.", 'error');
+                }
+            }
+
+            // Function to reset the admin password
+            async function resetAdminPassword() {
+                if (!isAdminAuthenticated) {
+                    showMessage("Please unlock the admin panel first.", 'error');
+                    return;
+                }
+                const newPassword = document.getElementById('new-password-reset-input').value;
+
+                if (newPassword.length === 0) {
+                    showMessage("New password cannot be empty.", 'error');
+                    return;
+                }
+
+                try {
+                    await updateDoc(adminDocRef, { password: newPassword });
+                    adminPassword = newPassword;
+                    showMessage("Password reset successfully!", 'info');
+                    document.getElementById('new-password-reset-input').value = '';
+                } catch (e) {
+                    console.error("Error resetting password: ", e);
+                    showMessage("Error resetting password. Please try again.", 'error');
+                }
+            }
+
+            // Function to generate the receipt and show the modal
+            function generateReceipt(order, orderId = "N/A") {
+                const total = order.items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+                const paymentText = order.paymentMethod === 'cash' ? 'Cash' : 'Mobile Payment';
+                const receiptHtml = `
+                    <h2 class="text-2xl font-bold mb-4">Receipt for Order #${orderId.substring(0, 8)}</h2>
+                    <p class="mb-2">Thank you for your order!</p>
+                    <p class="text-sm text-gray-500 mb-4">Payment Method: <span class="font-medium">${paymentText}</span></p>
+                    <ul class="space-y-2 mb-4">
+                        ${order.items.map(item => `
+                            <li class="flex justify-between items-center text-gray-700">
+                                <span>${item.name} x ${item.quantity} ${item.unit || ''}</span>
+                                <span class="font-medium">KSh ${(item.price * item.quantity).toFixed(2)}</span>
+                            </li>
+                        `).join('')}
+                    </ul>
+                    <div class="border-t border-gray-300 pt-4 flex justify-between items-center font-bold text-lg">
+                        <span>Total:</span>
+                        <span>KSh ${total.toFixed(2)}</span>
+                    </div>
+                `;
+                receiptContent.innerHTML = receiptHtml;
+                receiptModal.classList.remove('hidden');
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <!-- Password Setup Modal -->
+    <div id="password-setup-modal" class="fixed inset-0 bg-gray-600 bg-opacity-50 hidden flex justify-center items-center p-4 z-50">
+        <div class="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-sm">
+            <h2 class="text-2xl font-bold mb-4">Set Admin Password</h2>
+            <p class="text-gray-600 mb-4">This is your first time using the app. Please set a password to manage items.</p>
+            <input type="password" id="new-password-input" placeholder="Enter new password" class="w-full rounded-lg border border-gray-300 px-3 py-2 mb-4 focus:ring-2 focus:ring-blue-500" />
+            <button id="set-password-btn" class="w-full bg-blue-600 text-white font-semibold py-2 px-4 rounded-full hover:bg-blue-700 transition-colors">Set Password</button>
+        </div>
+    </div>
+
+    <!-- Mobile Payment Modal (New) -->
+    <div id="mobile-payment-modal" class="fixed inset-0 bg-gray-600 bg-opacity-50 hidden flex justify-center items-center p-4 z-50">
+        <div class="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-sm text-center">
+            <h2 class="text-2xl font-bold mb-4">Simulated Mobile Payment</h2>
+            <p class="text-gray-600 mb-4">To complete your order, please pay <strong>KSh <span id="mobile-payment-total" class="font-bold"></span></strong> to the following details:</p>
+            <div class="bg-gray-100 p-4 rounded-lg mb-4">
+                <p class="text-sm font-semibold text-gray-800">M-Pesa Pay Bill Number:</p>
+                <p class="text-lg font-mono text-gray-900">123456</p>
+                <p class="text-sm font-semibold text-gray-800 mt-2">Account Number:</p>
+                <p class="text-lg font-mono text-gray-900">7890</p>
+            </div>
+            <p class="text-xs text-gray-500 mb-4">This is a simulation and no real payment will be made.</p>
+            <div class="flex space-x-4 justify-center">
+                <button id="confirm-mobile-payment-btn" class="bg-green-600 text-white font-semibold py-2 px-4 rounded-full hover:bg-green-700 transition-colors">Confirm Payment</button>
+                <button id="cancel-mobile-payment-btn" class="bg-gray-200 text-gray-800 font-semibold py-2 px-4 rounded-full hover:bg-gray-300 transition-colors">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="bg-gray-100 min-h-screen p-4 flex justify-center">
+        <div class="container mx-auto grid grid-cols-1 md:grid-cols-3 gap-6">
+
+            <!-- Available Items Section -->
+            <div class="md:col-span-2 bg-white p-6 rounded-2xl shadow-xl">
+                <div class="flex items-center justify-between mb-4">
+                    <h1 class="text-3xl font-bold text-gray-900">Available Items</h1>
+                    <span id="user-id" class="text-xs text-gray-500"></span>
+                </div>
+                <div id="message-box" class="hidden"></div>
+                <div id="items-container" class="space-y-4">
+                    <div class="p-4 text-center text-gray-500">Loading items...</div>
+                </div>
+
+                <hr class="my-6 border-gray-200" />
+                
+                <!-- Admin Panel -->
+                <div class="mt-6 p-4 bg-blue-50 rounded-xl border border-blue-200">
+                    <div class="flex justify-between items-center mb-4">
+                        <h2 class="text-xl font-bold text-blue-800">Admin Panel</h2>
+                        <button id="logout-admin-btn" class="text-sm text-blue-600 hover:underline">Log Out</button>
+                    </div>
+                    
+                    <!-- Admin Login Form -->
+                    <div id="admin-login-form" class="space-y-4">
+                        <h3 class="font-bold text-gray-700">Admin Login</h3>
+                        <div class="flex space-x-2 items-end">
+                            <input type="password" id="admin-login-password" placeholder="Enter password" class="w-full rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                            <button id="unlock-admin-btn" class="bg-blue-600 text-white font-semibold py-2 px-4 rounded-full shadow-lg hover:bg-blue-700 transition-colors">Unlock</button>
+                        </div>
+                    </div>
+                    
+                    <!-- Admin Forms (Initially Hidden) -->
+                    <div id="admin-panel-forms" class="hidden">
+                        <div class="mt-6 space-y-4">
+                            <h3 class="font-bold text-gray-700">Add New Item</h3>
+                            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2 items-end">
+                                <input type="text" id="new-item-name" placeholder="Item Name" class="col-span-2 rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                                <input type="number" id="new-item-price" placeholder="Price (KSh)" step="0.01" class="rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                                <input type="number" id="new-item-quantity" placeholder="Quantity" class="rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                                <input type="text" id="new-item-unit" placeholder="e.g. cups, kg, pcs" class="rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                                <button id="add-item-btn" class="col-span-full bg-blue-600 text-white font-semibold py-2 px-4 rounded-full shadow-lg hover:bg-blue-700 transition-colors">Add</button>
+                            </div>
+                        </div>
+                        
+                        <div class="mt-6 space-y-4">
+                            <h3 class="font-bold text-gray-700">Update Item Details</h3>
+                            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2 items-end">
+                                <div class="flex-grow col-span-2">
+                                    <label for="update-item-select" class="block text-sm font-medium text-gray-700">Select Item:</label>
+                                    <select id="update-item-select" class="w-full rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500"></select>
+                                </div>
+                                <div class="flex-grow">
+                                    <label for="updated-name-input" class="block text-sm font-medium text-gray-700">New Name:</label>
+                                    <input type="text" id="updated-name-input" placeholder="New Name" class="w-full rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                                </div>
+                                <div class="flex-grow">
+                                    <label for="updated-price-input" class="block text-sm font-medium text-gray-700">New Price (KSh):</label>
+                                    <input type="number" id="updated-price-input" placeholder="Price (KSh)" step="0.01" class="w-full rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                                </div>
+                                <div class="flex-grow">
+                                    <label for="updated-unit-input" class="block text-sm font-medium text-gray-700">New Unit:</label>
+                                    <input type="text" id="updated-unit-input" placeholder="e.g. cups, kg" class="w-full rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                                </div>
+                                <button id="update-item-btn" class="col-span-full bg-blue-600 text-white font-semibold py-2 px-4 rounded-full shadow-lg hover:bg-blue-700 transition-colors">Update</button>
+                            </div>
+                        </div>
+
+                        <div class="mt-6 space-y-4">
+                            <h3 class="font-bold text-gray-700">Restock Item</h3>
+                            <div class="flex space-x-2 items-end">
+                                <div class="flex-grow">
+                                    <label for="restock-item-select" class="block text-sm font-medium text-gray-700">Select Item:</label>
+                                    <select id="restock-item-select" class="w-full rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500"></select>
+                                </div>
+                                <div class="flex-grow">
+                                    <label for="restock-quantity-input" class="block text-sm font-medium text-gray-700">Quantity to Add:</label>
+                                    <input type="number" id="restock-quantity-input" placeholder="Quantity" class="w-full rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                                </div>
+                                <button id="restock-btn" class="bg-blue-600 text-white font-semibold py-2 px-4 rounded-full shadow-lg hover:bg-blue-700 transition-colors whitespace-nowrap">Restock</button>
+                            </div>
+                        </div>
+
+                        <div class="mt-6 space-y-4">
+                            <h3 class="font-bold text-gray-700">Reset Admin Password</h3>
+                            <input type="password" id="new-password-reset-input" placeholder="New Password" class="w-full rounded-lg border border-gray-300 px-3 py-2 focus:ring-2 focus:ring-blue-500" />
+                            <button id="reset-password-btn" class="w-full bg-blue-600 text-white font-semibold py-2 px-4 rounded-full shadow-lg hover:bg-blue-700 transition-colors">Reset Password</button>
+                        </div>
+                    </div>
+
+                </div>
+            </div>
+
+            <!-- Cart & Orders Section -->
+            <div class="md:col-span-1 space-y-6">
+                <!-- Cart Section -->
+                <div class="bg-white p-6 rounded-2xl shadow-xl">
+                    <h2 class="text-2xl font-bold text-gray-900 mb-4">Your Order</h2>
+                    <ul id="cart-list" class="space-y-2 min-h-[50px]">
+                        <li class="text-gray-500">Cart is empty.</li>
+                    </ul>
+                    
+                    <div class="flex justify-between items-center mt-4 pt-4 border-t border-gray-200">
+                        <label for="payment-method" class="text-sm font-medium text-gray-700">Payment Method:</label>
+                        <select id="payment-method" class="rounded-lg border border-gray-300 px-3 py-2">
+                            <option value="cash">Cash</option>
+                            <option value="mobile-payment">Mobile Payment</option>
+                        </select>
+                    </div>
+
+                    <div class="flex justify-between items-center text-xl font-bold mt-4 pt-4 border-t border-gray-200">
+                        <span id="total-display">Total: KSh 0.00</span>
+                    </div>
+                    <button id="place-order-btn" class="mt-4 w-full bg-green-600 text-white font-semibold py-3 px-6 rounded-full shadow-lg hover:bg-green-700 transition-colors">
+                        Place Order
+                    </button>
+                </div>
+                
+                <!-- Placed Orders Section -->
+                <div class="bg-white p-6 rounded-2xl shadow-xl">
+                    <h2 class="text-2xl font-bold text-gray-900 mb-4">Placed Orders</h2>
+                    <div id="orders-container" class="space-y-4">
+                        <div class="p-4 text-center text-gray-500">No orders placed yet.</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Receipt Modal -->
+    <div id="receipt-modal" class="fixed inset-0 bg-gray-600 bg-opacity-50 hidden flex justify-center items-center p-4 z-50">
+        <div class="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-sm">
+            <div id="receipt-content"></div>
+            <div class="mt-6 text-center">
+                <button id="close-receipt-btn" class="bg-blue-600 text-white font-semibold py-2 px-4 rounded-full hover:bg-blue-700 transition-colors">
+                    Close
+                </button>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
